@@ -778,7 +778,7 @@ def test_build_broker_default_resolves_coinbase_through_the_registry(tmp_path, m
     import coinbase.rest
     from keel_broker_coinbase import CoinbaseAdapter
 
-    from keel.commands._common import _build_broker
+    from keel.commands._common import VENUE_TIMEOUT_SEC, _build_broker
 
     (tmp_path / ".env").write_text("CDP_API_KEY=cb-key\nCDP_API_SECRET=cb-secret\n")
     monkeypatch.chdir(tmp_path)
@@ -798,7 +798,8 @@ def test_build_broker_default_resolves_coinbase_through_the_registry(tmp_path, m
     assert calls["rest_kwargs"] == {
         "api_key": "cb-key",
         "api_secret": "cb-secret",
-        "timeout": None,
+        # Never `None` (#1024): requests reads that as "wait forever", which hung live 13 days.
+        "timeout": VENUE_TIMEOUT_SEC,
     }
     assert isinstance(broker._transport, _FakeRESTClient)
     # The default venue's broker is capabilities-bearing -- the read the venue-session
