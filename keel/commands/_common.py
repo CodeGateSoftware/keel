@@ -289,6 +289,17 @@ def _refutation_reason() -> str:
     return str(exc) if exc is not None else "venue posture check refused"
 
 
+#: Seconds any one venue request may take before it raises, when a `_build_broker` caller names
+#: no bound (#1024). A raise is recoverable: the cycle exits non-zero, the live wrapper does not
+#: stamp the day, and the next hourly trigger retries. A request with NO bound is not: one peer
+#: that stops answering mid-read blocks the process forever, and launchd will not start a job
+#: whose previous instance is still alive -- so a single hang silently ends live trading until a
+#: human notices (13 days, 2026-11-21 -> 2026-12-04). A DCA buy whose placement times out is not
+#: re-bought on retry: its `pending` row is in `executor.RESTING_STATUSES`, so the rule reads as
+#: `in_flight`. 10 s is the bound the alpaca transport already used inline.
+VENUE_TIMEOUT_SEC = 10
+
+
 def _build_broker(config: Config, *, timeout: int | None = None, repo: Any | None = None) -> Any:
     """Construct the real, network-talking broker for the venue `config.broker` selects.
 
@@ -322,9 +333,10 @@ def _build_broker(config: Config, *, timeout: int | None = None, repo: Any | Non
     (keel's PDT safety is the cadence, not the posture). The refusal names the posture
     and the fix; the runbook's "Account posture" section is the operator-facing half.
 
-    `timeout` (seconds) is optional and defaults to `None` -- the SDK's own default (no
-    timeout), matching every existing caller (the agent/executor broker path) exactly.
-    Callers that cannot tolerate a hung network call pass an explicit bound.
+    `timeout` (seconds) bounds every venue request; `None` means `VENUE_TIMEOUT_SEC`, never
+    "no limit". It used to mean the coinbase SDK's own default -- no timeout at all -- on the
+    agent/executor path, and that is what hung the live agent for 13 days (#1024). Callers
+    that want a different bound (`keel withdrawals show`) still pass one explicitly.
     """
     venue = config.broker.name
 
@@ -342,7 +354,7 @@ def _build_broker(config: Config, *, timeout: int | None = None, repo: Any | Non
         transport = RESTClient(
             api_key=secrets.get("api_key"),
             api_secret=secrets.get("api_secret"),
-            timeout=timeout,
+            timeout=VENUE_TIMEOUT_SEC if timeout is None else timeout,
         )
         # The registry-resolved adapter, not a hand-imported client -- the same
         # conformance-tested class every other venue resolves through.
@@ -386,7 +398,7 @@ def _build_broker(config: Config, *, timeout: int | None = None, repo: Any | Non
         secrets["secret_key"] or "",
         endpoint=config.broker.endpoint,
         data_feed=config.broker.data_feed,
-        timeout=10.0 if timeout is None else float(timeout),
+        timeout=VENUE_TIMEOUT_SEC if timeout is None else float(timeout),
     )
     # `adapter_cls` IS the class the entry point registered -- constructed through discovery
     # (not a direct import) so the installed adapter, not a hard dependency, is what runs.
