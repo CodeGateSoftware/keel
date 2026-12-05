@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from keel.commands import stall_watch
 from keel.web import api, events, runtime, staticfiles
 from keel.web.security import (
     CSRF_HEADER,
@@ -1524,12 +1525,19 @@ def serve(cfg: ServeConfig, *, echo: Callable[[str], None] = print) -> int:
         )
 
     previous_sigterm = _stop_on_sigterm()
+    # #1027: the one process that stays up while this profile's agent job is wedged watches that
+    # job, and says so when it stops cycling. The watching (launchctl, osascript) is the
+    # `keel.commands.stall_watch` service's, not this layer's (console rule 5). `None` off a
+    # release install -- see that module.
+    watch = stall_watch.start(running)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         echo("")
         echo("stopped.")
     finally:
+        if watch is not None:
+            watch.stop()
         # Put the handler back before anything else in this block: the cleanup below must run
         # under the caller's own signal disposition, not under one this function installed.
         if previous_sigterm is not None:
