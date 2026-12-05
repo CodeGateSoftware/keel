@@ -2785,3 +2785,76 @@ def test_900_a_sells_fee_releases_no_exposure(repo):
     )
 
     assert guards._open_exposure_by_asset(repo) == {"BTC": Decimal("25.0000")}
+
+
+# -- rail 2 and rule exits (#1028) -----------------------------------------------------------------
+#
+# A whole-position rule exit (`_handle_exits` -> `executor._build_intent`'s EXIT branch) is the one
+# SELL rail 2 does not gate: a stop or target that fires and is then refused leaves the position
+# held with no rule able to close it, asked again and refused every cycle. Every OTHER sell keeps
+# rail 2 -- the sleeve sell-side design's Q3 ruling ("slice, one leg per cycle; rail 2 is
+# unchanged for sells") still governs `reduce`, and `scale_out` and the protective bracket paths
+# are untouched.
+
+
+def test_rail2_does_not_gate_a_whole_position_rule_exit(repo):
+    intent = _intent(
+        side=Side.SELL,
+        stop=None,
+        notional=Decimal("250"),
+        rule_kind="turtle_breakout",
+        is_rule_exit=True,
+    )
+
+    result = check(intent, repo, _config(max_per_order_usd=Decimal("200")), NOW_TS)
+
+    assert result.ok is True, result.violations
+
+
+def test_rail2_still_gates_every_other_sell_above_the_cap(repo):
+    """Q3: a sleeve sell (`reduce`), a `scale_out` leg or a bracket is not a rule exit."""
+    intent = _intent(side=Side.SELL, stop=None, notional=Decimal("250"), rule_kind="reverse_dca")
+
+    result = check(intent, repo, _config(max_per_order_usd=Decimal("200")), NOW_TS)
+
+    assert _keys(result) == {"per_order_cap"}
+
+
+def test_a_buy_cannot_borrow_the_rule_exit_exemption(repo):
+    """The flag means nothing on a BUY: only a SELL can be a rule exit."""
+    intent = _intent(notional=Decimal("250"), is_rule_exit=True)
+
+    result = check(intent, repo, _config(max_per_order_usd=Decimal("200")), NOW_TS)
+
+    assert "per_order_cap" in _keys(result)
+
+
+def test_a_rule_exit_still_meets_every_other_sell_rail(repo):
+    """Only rail 2 is relaxed: the allowlist and sell-only-on-rule still veto a rule exit."""
+    intent = _intent(
+        product_id="DOGE-USD",
+        side=Side.SELL,
+        stop=None,
+        notional=Decimal("250"),
+        rule_kind="",
+        is_rule_exit=True,
+    )
+
+    result = check(intent, repo, _config(max_per_order_usd=Decimal("200")), NOW_TS)
+
+    assert _keys(result) == {"halal_allowlist", "sell_only_on_rule"}
+
+
+def test_a_rule_exit_is_still_stopped_by_the_kill_switch(repo):
+    repo.set_state("kill_switch", True)
+    intent = _intent(
+        side=Side.SELL,
+        stop=None,
+        notional=Decimal("250"),
+        rule_kind="turtle_breakout",
+        is_rule_exit=True,
+    )
+
+    result = check(intent, repo, _config(max_per_order_usd=Decimal("200")), NOW_TS)
+
+    assert _keys(result) == {"kill_switch"}

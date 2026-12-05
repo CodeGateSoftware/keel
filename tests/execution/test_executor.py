@@ -5350,3 +5350,33 @@ def test_a_balance_object_without_a_total_leg_does_not_raise() -> None:
 
     assert executor._fetch_quote_balance_pair(_Broker(), "USD") == (Decimal("250.10"), None)
     assert executor._fetch_available_quote(_Broker(), "USD") == Decimal("250.10")
+
+
+def test_a_rule_exit_above_the_per_order_cap_is_placed_not_trapped(repo):
+    """#1028: a $500 position under a $200 `max_per_order_usd` used to be vetoed by rail 2 on
+    every cycle its rule asked to exit, so the position could never be closed by that rule."""
+    _seed_filled_buy(repo, qty=Decimal("0.01"), price=Decimal("50000"))
+    config = _config(
+        caps=Caps(
+            max_per_order_usd=Decimal("200"),
+            max_per_day_usd=Decimal("300000"),
+            max_exposure_usd=Decimal("1000000"),
+            max_per_asset_pct=Decimal("1"),
+        )
+    )
+    broker = FakeBroker()
+
+    result = execute(_exit_signal(), broker, repo, config, "autonomous", None, now_ts=NOW_TS + 10)
+
+    assert result.vetoed_by == [], result.vetoed_by
+    assert result.placed is True
+
+
+def test_only_the_exit_branch_marks_an_intent_as_a_rule_exit(repo):
+    _seed_filled_buy(repo, qty=Decimal("0.01"), price=Decimal("50000"))
+
+    exit_intent = executor._build_intent(_exit_signal(), None, repo, _config(), NOW_TS)
+    enter_intent = executor._build_intent(_enter_signal(), None, repo, _config(), NOW_TS)
+
+    assert exit_intent is not None and exit_intent.is_rule_exit is True
+    assert enter_intent is not None and enter_intent.is_rule_exit is False

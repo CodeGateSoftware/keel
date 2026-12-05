@@ -1022,6 +1022,8 @@ def _build_intent(
         # pure function of the intent. `None` is fine and means "send unquantized".
         base_increment=_base_increment_for(broker, repo, signal.product_id, now_ts),
         available_base=held,
+        # #1028: the one SELL rail 2 does not gate -- see `OrderIntent.is_rule_exit`.
+        is_rule_exit=True,
     )
 
 
