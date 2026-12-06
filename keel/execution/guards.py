@@ -261,6 +261,12 @@ class OrderIntent:
     # posture, for the reason `_sell_base_size` gives: refusing a SELL strands a position that
     # wanted out, and an unreadable balance is not evidence the position is gone.
     available_base: Decimal | None = None
+    # #1028: this SELL is a WHOLE-POSITION RULE EXIT -- `executor._build_intent`'s EXIT branch,
+    # which `agent._handle_exits` reaches when the owning rule's `exit_signal` fires -- and the
+    # only order rail 2 does not gate. Set there and nowhere else: `reduce` (the sleeve sell, Q3),
+    # `scale_out`, `place_bracket` and `_roll_stop` all leave it False and keep rail 2. Ignored on
+    # a BUY.
+    is_rule_exit: bool = False
 
 
 #: Rails whose inputs describe the LIVE ACCOUNT and therefore cannot be evaluated offline:
@@ -591,8 +597,16 @@ def check(
             f"{config.allowlist!r}"
         )
 
-    # 2. Per-order $ cap.
-    if intent.notional > config.caps.max_per_order_usd:
+    # 2. Per-order $ cap -- on every order EXCEPT a whole-position rule exit (#1028). The exit
+    #    path sends one market SELL for what is held and never slices it, so gating it here turned
+    #    a fired stop or target on a position worth more than the cap into a position no rule
+    #    could ever close: vetoed, asked again next cycle, vetoed again. A sell lowers exposure;
+    #    it is already bounded by what is held (`_clamped_sell_qty`, rail 21), and rails 1, 10,
+    #    12, 18 and 19 still apply to it. Every OTHER sell keeps this rail: the sleeve
+    #    sell-side design's Q3 ruling (docs/superpowers/specs/2026-09-28-dca-sleeve-sell-side-
+    #    design.md) slices `reduce` into legs under the cap, one per cycle, and that stands.
+    rule_exit = not is_buy and intent.is_rule_exit
+    if not rule_exit and intent.notional > config.caps.max_per_order_usd:
         violations.append(
             f"per_order_cap: notional {intent.notional} exceeds max_per_order_usd "
             f"{config.caps.max_per_order_usd}"
