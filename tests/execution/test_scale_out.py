@@ -660,12 +660,28 @@ class _ShortFillingBroker(FakeBroker):
     """Fills SELLs at `fill_ratio` of what was ordered and reports it through `get_order`, the
     way the venue does and the way `_record_observed_fill_quantity` reads it."""
 
-    def __init__(self, fill_ratio: Decimal, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        fill_ratio: Decimal,
+        *,
+        order_status: str = "FILLED",
+        reject_second_sell: bool = False,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.fill_ratio = fill_ratio
+        self.order_status = order_status
+        self.reject_second_sell = reject_second_sell
+        self.sell_places = 0
         self._last_sell_size: Decimal = Decimal("0")
 
     def place_order(self, spec: OrderSpec, *, idempotency_key: str | None = None) -> PlaceResult:
+        if spec.side is Side.SELL:
+            self.sell_places += 1
+            if self.reject_second_sell and self.sell_places == 2:
+                self.events.append("place")
+                self.place_calls.append({"spec": spec})
+                return PlaceResult(success=False, broker_order_id=None, reason="no funds")
         if isinstance(spec, BracketGTC) is False and getattr(spec, "base_size", None) is not None:
             self._last_sell_size = Decimal(spec.base_size)
         return super().place_order(spec, idempotency_key=idempotency_key)
@@ -675,7 +691,7 @@ class _ShortFillingBroker(FakeBroker):
 
         return OrderStatus(
             order_id=order_id,
-            status="FILLED",
+            status=self.order_status,
             filled_size=self._last_sell_size * self.fill_ratio,
             average_filled_price=TARGET,
             total_fees=Decimal("0.20"),
@@ -710,3 +726,205 @@ def test_a_scale_out_the_venue_filled_short_books_only_what_sold(repo):  # noqa:
         "the tranche was reduced by the REQUESTED quantity rather than the one the venue sold"
     )
     assert position["qty"] == Decimal("0.14")
+
+
+@pytest.mark.parametrize("order_status", ["FILLED", "CANCELLED"])
+def test_a_short_filled_scale_out_re_brackets_the_ledger_remainder(repo, order_status):  # noqa: F811
+    """Issue #893: the replacement bracket must cover what is STILL HELD, not pre-sale `remainder`.
+
+    Hold 0.2, scale out 0.1, and suppose the venue fills only 0.06 (either `FILLED` or a partial
+    IOC ending `CANCELLED`). `_book_scale_out` reduces the tranche by 0.06 to 0.14. Re-placing
+    the bracket at the pre-sale `remainder` (0.1) leaves 0.04 unprotected with a resting bracket
+    so `reconcile_unbracketed_positions` skips the product.
+    """
+    broker = _ShortFillingBroker(Decimal("0.6"), order_status=order_status)
+    _seed_bracketed_tranche(repo, broker)
+
+    result = scale_out(
+        broker,
+        repo,
+        _config(),
+        product_id=PRODUCT,
+        qty=Decimal("0.1"),
+        exit_price=TARGET,
+        rule_name="pullback_continuation",
+        now_ts=NOW_TS,
+    )
+
+    assert result.placed is True
+    assert result.bracket_order_id is not None
+    bracket_spec = broker.place_calls[1]["spec"]
+    assert isinstance(bracket_spec, BracketGTC)
+    assert bracket_spec.base_size == Decimal("0.14"), (
+        "the replacement bracket was sized from the pre-sale remainder rather than the "
+        f"post-booking ledger holding -- saw {bracket_spec.base_size}, leaving unsold excess naked"
+    )
+    position = repo.get_open_positions(PRODUCT)[0]
+    assert position["qty"] == Decimal("0.14")
+    assert position["bracket_order_id"] == result.bracket_order_id
+    assert repo.get_state(f"{UNBRACKETED_PREFIX}{PRODUCT}") is None
+
+
+def test_a_short_filled_scale_out_whose_re_bracket_is_rejected_records_the_unsold_excess(
+    repo,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issue #893: when the short-filled scale-out's replacement bracket is rejected, both the
+    retained `unbracketed:` retry record and the CRITICAL log must name the full post-booking
+    remainder (0.14), not the smaller pre-sale remainder (0.1)."""
+    broker = _ShortFillingBroker(Decimal("0.6"), reject_second_sell=True)
+    _seed_bracketed_tranche(repo, broker)
+    broker.sell_places = 0  # `_seed_bracketed_tranche`'s own bracket placement must not count
+
+    with caplog.at_level(logging.CRITICAL):
+        result = scale_out(
+            broker,
+            repo,
+            _config(),
+            product_id=PRODUCT,
+            qty=Decimal("0.1"),
+            exit_price=TARGET,
+            rule_name="pullback_continuation",
+            now_ts=NOW_TS,
+        )
+
+    assert result.placed is True
+    assert result.bracket_order_id is None
+    assert broker.place_calls[1]["spec"].base_size == Decimal("0.14")
+    retry_record = repo.get_state(f"{UNBRACKETED_PREFIX}{PRODUCT}")
+    assert retry_record is not None
+    assert retry_record["qty"] == Decimal("0.14")
+    [critical] = [r for r in caplog.records if r.getMessage() == "executor.position_unprotected"]
+    assert getattr(critical, _FIELDS_ATTR)["attempted_qty"] == "0.14"
+
+
+def test_a_short_filled_scale_out_across_multiple_tranches_re_brackets_their_sum(repo):  # noqa: F811
+    """When FIFO consumption spans or leaves multiple open tranches, the replacement bracket
+    protects their combined remaining `qty` and repoints every surviving tranche."""
+    broker = _ShortFillingBroker(Decimal("0.6"))
+    _seed_open_position(repo, PRODUCT, Decimal("0.1"), ENTRY)
+    _seed_open_position(repo, PRODUCT, Decimal("0.1"), ENTRY)
+    bracket_id = place_bracket(
+        broker,
+        repo,
+        _config(),
+        product_id=PRODUCT,
+        qty=HELD,
+        stop=STOP,
+        target=TARGET,
+        rule_name="pullback_continuation",
+        now_ts=NOW_TS,
+    )
+    assert bracket_id is not None
+    t1 = repo.open_position(
+        product_id=PRODUCT,
+        rule_name="pullback_continuation",
+        opened_at=NOW_TS - 2000,
+        qty=Decimal("0.1"),
+        entry_fill=ENTRY,
+        entry_fee=Decimal("0.5"),
+        initial_stop=STOP,
+        bracket_order_id=bracket_id,
+    )
+    t2 = repo.open_position(
+        product_id=PRODUCT,
+        rule_name="pullback_continuation",
+        opened_at=NOW_TS - 1000,
+        qty=Decimal("0.1"),
+        entry_fill=ENTRY,
+        entry_fee=Decimal("0.5"),
+        initial_stop=STOP,
+        bracket_order_id=bracket_id,
+    )
+    broker.events.clear()
+    broker.place_calls.clear()
+    broker.cancel_calls.clear()
+
+    result = scale_out(
+        broker,
+        repo,
+        _config(),
+        product_id=PRODUCT,
+        qty=Decimal("0.1"),
+        exit_price=TARGET,
+        rule_name="pullback_continuation",
+        now_ts=NOW_TS,
+    )
+
+    assert result.bracket_order_id is not None
+    bracket_spec = broker.place_calls[1]["spec"]
+    assert isinstance(bracket_spec, BracketGTC)
+    assert bracket_spec.base_size == Decimal("0.14")
+    surviving = repo.get_open_positions(PRODUCT)
+    assert [(p["id"], p["qty"], p["bracket_order_id"]) for p in surviving] == [
+        (t1, Decimal("0.04"), result.bracket_order_id),
+        (t2, Decimal("0.1"), result.bracket_order_id),
+    ]
+
+
+def test_a_short_filled_scale_out_without_tranche_rows_re_brackets_from_orders_ledger(repo):  # noqa: F811
+    """Pre-ledger positions (`orders` rows with no `positions` rows) still exist in legacy state
+    and tests; falling back to `_held_position` after the sell still covers the unsold excess."""
+    broker = _ShortFillingBroker(Decimal("0.6"))
+    _seed_open_position(repo, PRODUCT, HELD, ENTRY)
+    bracket_id = place_bracket(
+        broker,
+        repo,
+        _config(),
+        product_id=PRODUCT,
+        qty=HELD,
+        stop=STOP,
+        target=TARGET,
+        rule_name="pullback_continuation",
+        now_ts=NOW_TS,
+    )
+    assert bracket_id is not None
+    broker.events.clear()
+    broker.place_calls.clear()
+    broker.cancel_calls.clear()
+
+    result = scale_out(
+        broker,
+        repo,
+        _config(),
+        product_id=PRODUCT,
+        qty=Decimal("0.1"),
+        exit_price=TARGET,
+        rule_name="pullback_continuation",
+        now_ts=NOW_TS,
+    )
+
+    assert result.bracket_order_id is not None
+    bracket_spec = broker.place_calls[1]["spec"]
+    assert isinstance(bracket_spec, BracketGTC)
+    assert bracket_spec.base_size == Decimal("0.14")
+
+
+def test_a_scale_out_that_overfills_the_whole_holding_retires_bracket_state(repo, caplog):  # noqa: F811
+    """If the venue reports filling the entire remaining position on a partial SELL, nothing is
+    left to bracket -- retire the bracket keys instead of calling `place_bracket(qty=0)`."""
+    broker = _ShortFillingBroker(Decimal("2.0"))
+    _seed_bracketed_tranche(repo, broker)
+    repo.set_state(f"position_rule:{PRODUCT}", {"rule_name": "pullback_continuation"})
+
+    with caplog.at_level(logging.CRITICAL):
+        result = scale_out(
+            broker,
+            repo,
+            _config(),
+            product_id=PRODUCT,
+            qty=Decimal("0.1"),
+            exit_price=TARGET,
+            rule_name="pullback_continuation",
+            now_ts=NOW_TS,
+        )
+
+    assert result.placed is True
+    assert result.bracket_order_id is None
+    assert len(broker.place_calls) == 1
+    assert repo.get_open_positions(PRODUCT) == []
+    assert repo.get_state(f"position_rule:{PRODUCT}") is None
+    assert repo.get_state(f"open_stop:{PRODUCT}") is None
+    assert repo.get_state(f"open_target:{PRODUCT}") is None
+    assert repo.get_state(f"{UNBRACKETED_PREFIX}{PRODUCT}") is None
+    assert not [r for r in caplog.records if r.getMessage() == "executor.position_unprotected"]
