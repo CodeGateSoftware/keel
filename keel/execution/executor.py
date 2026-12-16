@@ -2975,6 +2975,32 @@ def scale_out(
 
     _book_scale_out(repo, config, product_id, result.order_id, now_ts)
 
+    # #893: size the replacement bracket from what the ledger ACTUALLY holds after
+    # `_book_scale_out`, never from the pre-sale `remainder`. `_book_scale_out` reduces the
+    # tranche by `filled_quantity or qty`: hold 0.2, scale out 0.1, and fill only 0.06, and the
+    # ledger holds 0.14 while pre-sale `remainder` is 0.1. `place_bracket` only clamps down, so
+    # passing `remainder` leaves the 0.04 unsold excess unprotected AND unrecorded (a resting
+    # bracket makes `reconcile_unbracketed_positions` skip the product). Reading
+    # `get_open_positions` first also preserves `_book_scale_out`'s conservative full-tranche
+    # fallback when an exit has no observed fill price; `_held_position` covers legacy
+    # orders-only callers that carry no `positions` rows. Retiring pre-ledger orders-only support
+    # would drop the fallback here to `sum` over `open_positions` alone.
+    open_positions = repo.get_open_positions(product_id)
+    rebracket_qty = (
+        sum((p["qty"] for p in open_positions), Decimal("0"))
+        if open_positions
+        else _held_position(repo, product_id)[0]
+    )
+    if rebracket_qty <= 0:
+        # Only reachable if the venue filled >= the whole holding on a partial SELL; `BracketGTC`
+        # rejects a non-positive size, so retire the bracket state cleanly rather than failing
+        # `_bracket_spec` on qty=0.
+        repo.set_state(f"position_rule:{product_id}", None)
+        repo.set_state(f"open_stop:{product_id}", None)
+        repo.set_state(f"open_target:{product_id}", None)
+        repo.set_state(f"{UNBRACKETED_PREFIX}{product_id}", None)
+        return replace(result, bracket_order_id=None)
+
     # The remainder's bracket, at the levels the position already had. `place_bracket` owns the
     # rest of the protocol on both outcomes: it writes `open_stop`/`open_target` and clears the
     # crash ledger on success, and re-writes the ledger (now sized from the tranche the booking
@@ -2984,7 +3010,7 @@ def scale_out(
         repo,
         config,
         product_id=product_id,
-        qty=remainder,
+        qty=rebracket_qty,
         stop=stop,
         target=target,
         rule_name=rule_name,
@@ -3017,7 +3043,7 @@ def scale_out(
             logging.CRITICAL,
             "executor.position_unprotected",
             product=product_id,
-            attempted_qty=str(remainder),
+            attempted_qty=str(rebracket_qty),
             retry_scheduled=retry_scheduled,
             detail=detail,
         )
